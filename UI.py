@@ -21,7 +21,7 @@ from PyQt5.QtGui import QPixmap, QImage, QFont, QPalette, QColor, QIcon
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread, QSize
 import qdarkstyle
 # 在导入深度学习库前禁用 GPU 检测，避免启动卡顿
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', '-1')
+os.environ.pop('CUDA_VISIBLE_DEVICES', None)
 os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')
 os.environ.setdefault('OMP_NUM_THREADS', '1')
 # 预先添加 torch DLL 搜索目录，避免 Windows 下 c10.dll 依赖解析失败
@@ -51,6 +51,19 @@ from yolo_face_detection import download_face_model, load_font, cv2_add_chinese_
 # DeepFace 兜底支持（延迟按需加载）
 HAS_DEEPFACE = False
 DeepFace = None
+
+# DeepFace 英文到中文的表情映射，用于统一显示
+df_to_cn = {
+    'angry': '愤怒',
+    'disgust': '厌恶',
+    'fear': '恐惧',
+    'happy': '高兴',
+    'sad': '悲伤',
+    'surprise': '惊讶',
+    'neutral': '中性'
+}
+# UI 仪表盘使用的中文表情标签集合（覆盖 YOLO/DeepFace 两端）
+EMOTION_LABELS_CN = ['愤怒', '厌恶', '高兴', '中性', '悲伤', '惊讶', '恐惧']
 
 def _load_deepface():
     global HAS_DEEPFACE, DeepFace
@@ -90,6 +103,7 @@ class VideoThread(QThread):
         self.pose_model = None
         self.det_model = None
         self.conf_threshold = 0.5
+        self.infer_device = 'cuda:0' if (hasattr(torch, 'cuda') and torch.cuda.is_available() and torch.cuda.device_count() > 0) else 'cpu'
 
     def set_models(self, face_model, emotion_model, pose_model=None, det_model=None):
         self.face_model = face_model
@@ -134,7 +148,7 @@ class VideoThread(QThread):
                         for (x1, y1, x2, y2) in self.face_model.detect(frame):
                             boxes_data.append((x1, y1, x2, y2))
                     else:
-                        results = self.face_model(frame, conf=self.conf_threshold)
+                        results = self.face_model(frame, device=self.infer_device, conf=self.conf_threshold)
                         for result in results:
                             for box in result.boxes:
                                 x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
@@ -175,7 +189,7 @@ class VideoThread(QThread):
                             else:
                                 face_roi_gray = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
                                 face_roi_gray_3ch = cv2.cvtColor(face_roi_gray, cv2.COLOR_GRAY2BGR)
-                                emotion_results = self.emotion_model(face_roi_gray_3ch)
+                                emotion_results = self.emotion_model(face_roi_gray_3ch, device=self.infer_device)
                                 probs = emotion_results[0].probs.data.tolist()
                                 class_id = probs.index(max(probs))
                                 confidence = max(probs)
@@ -204,6 +218,7 @@ class VideoThread(QThread):
             if not ret:
                 break
 
+            frame_emotions = []
             frame_count += 1
             if self.mode == 'video' and total_frames > 0:
                 progress = int((frame_count / total_frames) * 100)
@@ -218,7 +233,7 @@ class VideoThread(QThread):
             # 姿态估计（优先用于统计学生和绘制骨架）
             if self.pose_model:
                 try:
-                    pose_results = self.pose_model(frame, conf=max(0.15, min(self.conf_threshold, 0.5)))
+                    pose_results = self.pose_model(frame, device=self.infer_device, conf=max(0.15, min(self.conf_threshold, 0.5)))
                     for result in pose_results:
                         boxes = getattr(result, 'boxes', None)
                         kps = getattr(result, 'keypoints', None)
@@ -237,7 +252,7 @@ class VideoThread(QThread):
             # 通用检测（获取 cell phone 框，同时在未加载姿态时获取 person 框）
             if self.det_model:
                 try:
-                    det_results = self.det_model(frame, conf=max(0.25, self.conf_threshold))
+                    det_results = self.det_model(frame, device=self.infer_device, conf=max(0.25, self.conf_threshold))
                     names = getattr(self.det_model, 'names', {})
                     for result in det_results:
                         for box in result.boxes:
@@ -263,7 +278,7 @@ class VideoThread(QThread):
                         face_boxes = self.face_model.detect(frame)
                     else:
                         # YOLO 人脸
-                        results = self.face_model(frame, conf=max(0.25, self.conf_threshold))
+                        results = self.face_model(frame, device=self.infer_device, conf=max(0.25, self.conf_threshold))
                         for result in results:
                             for box in result.boxes:
                                 x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
@@ -295,14 +310,16 @@ class VideoThread(QThread):
                             dominant_eng = max(emo_dict, key=emo_dict.get)
                             confidence = float(emo_dict[dominant_eng]) / 100.0 if emo_dict[dominant_eng] > 1 else float(emo_dict[dominant_eng])
                             emotion = df_to_cn.get(dominant_eng, dominant_eng)
+                            frame_emotions.append(emotion)
                         else:
                             face_gray = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
                             face_gray_3ch = cv2.cvtColor(face_gray, cv2.COLOR_GRAY2BGR)
-                            emotion_results = self.emotion_model(face_gray_3ch)
+                            emotion_results = self.emotion_model(face_gray_3ch, device=self.infer_device)
                             probs = emotion_results[0].probs.data.tolist()
                             class_id = probs.index(max(probs))
                             confidence = max(probs)
                             emotion = emotion_labels[class_id]
+                            frame_emotions.append(emotion)
                         text = f"{emotion}: {confidence:.2f}"
                         if y1e > 40:
                             text_pos = (x1e, y1e - 35)
@@ -312,45 +329,66 @@ class VideoThread(QThread):
                     except Exception as e:
                         print(f"处理人脸时出错: {e}")
 
-            # 姿态骨架与手机使用判定
+            # 姿态骨架与手机使用判定（改进：人框重叠 + 手腕/脸部近邻）
             phone_users = set()
             kp_edges = [(5,6),(5,7),(7,9),(6,8),(8,10),(5,11),(6,12),(11,12),(11,13),(13,15),(12,14),(14,16)]
             for idx, p in enumerate(persons):
                 (x1, y1, x2, y2) = p['bbox']
                 using_phone = False
-                # 关键点与手机框重叠：手腕 9,10
-                if p['kpts'] is not None and len(phone_boxes) > 0:
-                    for wrist_idx in (9, 10):
-                        if wrist_idx < len(p['kpts']):
-                            wx, wy = p['kpts'][wrist_idx]
-                            if not np.isnan(wx) and not np.isnan(wy):
-                                for (px1, py1, px2, py2) in phone_boxes:
-                                    if px1 <= wx <= px2 and py1 <= wy <= py2:
-                                        using_phone = True
-                                        break
-                        if using_phone:
-                            break
-                elif len(phone_boxes) > 0:
-                    for (px1, py1, px2, py2) in phone_boxes:
-                        ix1, iy1 = max(x1, px1), max(y1, py1)
-                        ix2, iy2 = min(x2, px2), min(y2, py2)
-                        if ix1 < ix2 and iy1 < iy2:
-                            using_phone = True
-                            break
+                kpts = p.get('kpts')
+                person_w = max(1, x2 - x1)
+                person_h = max(1, y2 - y1)
+                person_diag = (person_w ** 2 + person_h ** 2) ** 0.5
+                d_thresh = max(15, int(person_diag * 0.12))
+                wrists = []
+                face_pts = []
+                if kpts is not None:
+                    # 手腕关键点 9,10
+                    if 9 < len(kpts):
+                        wx, wy = kpts[9]
+                        if not (np.isnan(wx) or np.isnan(wy)):
+                            wrists.append((int(wx), int(wy)))
+                    if 10 < len(kpts):
+                        wx, wy = kpts[10]
+                        if not (np.isnan(wx) or np.isnan(wy)):
+                            wrists.append((int(wx), int(wy)))
+                    # 面部关键点近邻（鼻/眼）0,1,2
+                    for fid in (0, 1, 2):
+                        if fid < len(kpts):
+                            fx, fy = kpts[fid]
+                            if not (np.isnan(fx) or np.isnan(fy)):
+                                face_pts.append((int(fx), int(fy)))
+                for (px1, py1, px2, py2) in phone_boxes:
+                    pcx, pcy = (px1 + px2) // 2, (py1 + py2) // 2
+                    # 与 person 框有重叠时才考虑归属
+                    ix1, iy1 = max(x1, px1), max(y1, py1)
+                    ix2, iy2 = min(x2, px2), min(y2, py2)
+                    overlaps = ix1 < ix2 and iy1 < iy2
+                    if not overlaps:
+                        continue
+                    wrist_in_box = any(px1 <= wx <= px2 and py1 <= wy <= py2 for (wx, wy) in wrists)
+                    near_wrist = any(((wx - pcx) ** 2 + (wy - pcy) ** 2) ** 0.5 <= d_thresh for (wx, wy) in wrists)
+                    near_face = any(((fx - pcx) ** 2 + (fy - pcy) ** 2) ** 0.5 <= int(person_diag * 0.18) for (fx, fy) in face_pts)
+                    if wrist_in_box or near_wrist or near_face:
+                        using_phone = True
+                        break
+                if kpts is None and not using_phone:
+                    # 无关键点时的回退：与人框重叠即可认为使用手机
+                    using_phone = any(max(x1, px1) < min(x2, px2) and max(y1, py1) < min(y2, py2) for (px1, py1, px2, py2) in phone_boxes)
 
                 color = (0, 0, 255) if using_phone else (0, 255, 0)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-                if p['kpts'] is not None:
-                    kpts = p['kpts']
+                if kpts is not None:
+                    kpts_arr = kpts
                     for a, b in kp_edges:
-                        if a < len(kpts) and b < len(kpts):
-                            xa, ya = int(kpts[a][0]), int(kpts[a][1])
-                            xb, yb = int(kpts[b][0]), int(kpts[b][1])
+                        if a < len(kpts_arr) and b < len(kpts_arr):
+                            xa, ya = int(kpts_arr[a][0]), int(kpts_arr[a][1])
+                            xb, yb = int(kpts_arr[b][0]), int(kpts_arr[b][1])
                             if not (np.isnan(xa) or np.isnan(ya) or np.isnan(xb) or np.isnan(yb)):
                                 cv2.line(frame, (xa, ya), (xb, yb), (255, 255, 0), 2)
-                    for j in range(len(kpts)):
-                        xk, yk = int(kpts[j][0]), int(kpts[j][1])
+                    for j in range(len(kpts_arr)):
+                        xk, yk = int(kpts_arr[j][0]), int(kpts_arr[j][1])
                         if not (np.isnan(xk) or np.isnan(yk)):
                             cv2.circle(frame, (xk, yk), 3, (0, 255, 255), -1)
 
@@ -358,6 +396,7 @@ class VideoThread(QThread):
                     phone_users.add(idx)
 
             phone_users_count = len(phone_users)
+            phones_detected = len(phone_boxes)
 
             # 绘制手机框
             for (px1, py1, px2, py2) in phone_boxes:
@@ -368,9 +407,15 @@ class VideoThread(QThread):
             if students_count == 0:
                 students_count = len(face_boxes)
 
+            # 当前帧表情统计
+            emotion_counts = {k: 0 for k in EMOTION_LABELS_CN}
+            for emo in frame_emotions:
+                if emo in emotion_counts:
+                    emotion_counts[emo] += 1
+
             # 发送统计数据到 UI
             try:
-                self.stats_signal.emit({'students': students_count, 'phone': phone_users_count})
+                self.stats_signal.emit({'students': students_count, 'phone': phone_users_count, 'phones_detected': phones_detected, 'emotions': emotion_counts})
             except Exception:
                 pass
 
@@ -565,6 +610,26 @@ class FaceDetectionApp(QMainWindow):
         conf_layout.addWidget(self.conf_value_label)
         param_layout.addLayout(conf_layout)
 
+        # 设备选择
+        device_layout = QHBoxLayout()
+        device_label = QLabel("推理设备:")
+        device_label.setStyleSheet("font-size: 15px;")
+        self.device_combo = QComboBox()
+        self.device_combo.setStyleSheet("padding: 10px; font-size: 15px;")
+        self.device_combo.addItem("自动")
+        try:
+            if hasattr(torch, 'cuda') and torch.cuda.is_available():
+                for i in range(torch.cuda.device_count()):
+                    name = torch.cuda.get_device_name(i)
+                    self.device_combo.addItem(f"GPU{i} | {name}")
+        except Exception:
+            pass
+        self.device_combo.addItem("CPU")
+        self.device_combo.currentIndexChanged.connect(self.on_device_changed)
+        device_layout.addWidget(device_label)
+        device_layout.addWidget(self.device_combo)
+        param_layout.addLayout(device_layout)
+
         param_group.setLayout(param_layout)
         control_panel_layout.addWidget(param_group)
 
@@ -653,7 +718,46 @@ class FaceDetectionApp(QMainWindow):
         self.image_label.setText("等待开始检测...")
         display_layout.addWidget(self.image_label)
 
-        # 统计信息标签
+        # 课堂仪表盘
+        self.dashboard_group = QGroupBox("课堂仪表盘")
+        dash_layout = QGridLayout()
+        dash_layout.setContentsMargins(15, 20, 15, 15)
+        dash_layout.setSpacing(10)
+        # 学生数
+        dash_layout.addWidget(QLabel("学生数"), 0, 0)
+        self.dash_students_value = QLabel("0")
+        dash_layout.addWidget(self.dash_students_value, 0, 1)
+        # 检测到手机
+        dash_layout.addWidget(QLabel("检测到手机"), 1, 0)
+        self.dash_phone_detected_value = QLabel("0")
+        dash_layout.addWidget(self.dash_phone_detected_value, 1, 1)
+        # 玩手机人数
+        dash_layout.addWidget(QLabel("玩手机人数"), 2, 0)
+        self.dash_phone_users_value = QLabel("0")
+        dash_layout.addWidget(self.dash_phone_users_value, 2, 1)
+        # 玩手机比例
+        dash_layout.addWidget(QLabel("玩手机比例"), 3, 0)
+        self.dash_phone_ratio_bar = QProgressBar()
+        self.dash_phone_ratio_bar.setRange(0, 100)
+        self.dash_phone_ratio_bar.setValue(0)
+        dash_layout.addWidget(self.dash_phone_ratio_bar, 3, 1)
+        # 表情分布
+        self.emotion_bars = {}
+        row = 4
+        for label_cn in EMOTION_LABELS_CN:
+            dash_layout.addWidget(QLabel(label_cn), row, 0)
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setFormat("%p%")
+            bar.setFixedHeight(16)
+            self.emotion_bars[label_cn] = bar
+            dash_layout.addWidget(bar, row, 1)
+            row += 1
+        self.dashboard_group.setLayout(dash_layout)
+        display_layout.addWidget(self.dashboard_group)
+
+        # 统计信息标签（简要）
         self.stats_label = QLabel("学生数：0｜玩手机：0")
         self.stats_label.setAlignment(Qt.AlignCenter)
         self.stats_label.setStyleSheet("font-size: 16px; color: #E0E0E0; padding: 6px;")
@@ -898,6 +1002,27 @@ class FaceDetectionApp(QMainWindow):
         if self.video_thread and self.video_thread.isRunning():
             self.video_thread.set_conf_threshold(self.conf_slider.value())
 
+    def on_device_changed(self):
+        """处理设备选择改变"""
+        text = self.device_combo.currentText()
+        if text.startswith("GPU"):
+            idx = text.split("|")[0].strip().replace("GPU", "")
+            idx = idx.strip()
+            try:
+                gpu_idx = int(idx)
+                self.selected_device = f"cuda:{gpu_idx}"
+            except Exception:
+                self.selected_device = 'cuda:0'
+        elif text == "CPU":
+            self.selected_device = 'cpu'
+        else:  # 自动
+            if hasattr(torch, 'cuda') and torch.cuda.is_available() and torch.cuda.device_count() > 0:
+                self.selected_device = 'cuda:0'
+            else:
+                self.selected_device = 'cpu'
+        if self.video_thread and self.video_thread.isRunning():
+            self.video_thread.infer_device = self.selected_device
+
     def toggle_detection(self):
         """开始/停止检测"""
         if self.video_thread and self.video_thread.isRunning():
@@ -968,6 +1093,12 @@ class FaceDetectionApp(QMainWindow):
 
             # 设置模型
             self.video_thread.set_models(self.face_model, self.emotion_model, self.pose_model, self.det_model)
+            # 同步表情模型类型（支持 deepface 兜底识别）
+            self.video_thread.emotion_model_type = getattr(self, 'emotion_model_type', 'yolo')
+            # 设置推理设备（默认自动，用户可选）
+            if not hasattr(self, 'selected_device'):
+                self.selected_device = 'cuda:0' if (hasattr(torch, 'cuda') and torch.cuda.is_available() and torch.cuda.device_count() > 0) else 'cpu'
+            self.video_thread.infer_device = self.selected_device
             self.video_thread.set_conf_threshold(self.conf_slider.value())
 
             # 连接信号
@@ -994,7 +1125,26 @@ class FaceDetectionApp(QMainWindow):
     def update_stats(self, stats: dict):
         students = stats.get('students', 0)
         phone_users = stats.get('phone', 0)
+        phones_detected = stats.get('phones_detected', 0)
+        emotions = stats.get('emotions', {})
         self.stats_label.setText(f"学生数：{students}｜玩手机：{phone_users}")
+        # 仪表盘数值
+        if hasattr(self, 'dash_students_value'):
+            self.dash_students_value.setText(str(students))
+        if hasattr(self, 'dash_phone_detected_value'):
+            self.dash_phone_detected_value.setText(str(phones_detected))
+        if hasattr(self, 'dash_phone_users_value'):
+            self.dash_phone_users_value.setText(str(phone_users))
+        if hasattr(self, 'dash_phone_ratio_bar'):
+            ratio = int(100 * phone_users / max(1, students))
+            self.dash_phone_ratio_bar.setValue(ratio)
+        # 表情分布更新
+        total_faces = sum(emotions.values()) if isinstance(emotions, dict) else 0
+        if hasattr(self, 'emotion_bars') and isinstance(self.emotion_bars, dict):
+            for label_cn, bar in self.emotion_bars.items():
+                val = emotions.get(label_cn, 0)
+                perc = int(100 * (val / max(1, total_faces)))
+                bar.setValue(perc)
 
     def convert_cv_qt(self, cv_img):
         """将OpenCV图像转换为QPixmap"""
@@ -1006,58 +1156,41 @@ class FaceDetectionApp(QMainWindow):
         return QPixmap.fromImage(p)
 
     def save_result(self):
-        """保存结果"""
+        """保存当前显示的结果图片"""
         if not hasattr(self, 'current_image'):
             QMessageBox.warning(self, "警告", "没有可保存的结果")
             return
-
-        # 选择保存路径
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "保存结果", "", "图片文件 (*.jpg *.png)"
-        )
-
+        file_path, _ = QFileDialog.getSaveFileName(self, "保存结果", "", "图片文件 (*.jpg *.png)")
         if file_path:
             try:
-                # 创建目录
                 os.makedirs(os.path.dirname(file_path), exist_ok=True)
-                # 保存图像
                 cv2.imwrite(file_path, self.current_image)
                 QMessageBox.information(self, "成功", f"结果已保存至: {file_path}")
             except Exception as e:
                 QMessageBox.critical(self, "错误", f"保存失败: {str(e)}")
 
     def closeEvent(self, event):
-        """窗口关闭事件"""
-        # 停止视频线程
-        if self.video_thread and self.video_thread.isRunning():
+        """窗口关闭事件：安全停止视频线程"""
+        if getattr(self, 'video_thread', None) and self.video_thread.isRunning():
             self.video_thread.stop()
-
         event.accept()
 
     def image_processed_callback(self):
-        """图片处理完成后的回调函数"""
-        # 更新UI状态
+        """图片模式处理完成后的回调：恢复 UI 状态"""
         self.start_button.setText("开始检测")
         self.save_button.setEnabled(True)
         self.mode_combo.setEnabled(True)
         self.file_button.setEnabled(True)
         self.model_combo.setEnabled(True)
         self.progress_group.setVisible(False)
-
-        # 清除视频线程引用，允许再次检测同一图片
+        # 允许再次检测同一图片
         self.video_thread = None
-
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-
     # 设置应用样式
     app.setStyle(QStyleFactory.create("Fusion"))
-
     # 创建并显示主窗口
     window = FaceDetectionApp()
     window.show()
-
     sys.exit(app.exec_())
-
-    # update_stats 已移动至 FaceDetectionApp 类内部
