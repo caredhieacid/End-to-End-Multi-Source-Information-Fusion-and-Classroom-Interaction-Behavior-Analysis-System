@@ -2,6 +2,8 @@
 
 English: End-to-End Multi-Source Information Fusion and Classroom Interaction Behavior Analysis System (aka ClassSense)
 
+![效果图](效果图.png)
+
 一个面向课堂场景的端到端视觉系统，融合人脸检测、表情识别、人体姿态、通用目标（如手机）检测等多源信息，实时分析课堂交互行为与状态，并提供直观的桌面 UI 进行演示与操作。
 
 ## 亮点特性
