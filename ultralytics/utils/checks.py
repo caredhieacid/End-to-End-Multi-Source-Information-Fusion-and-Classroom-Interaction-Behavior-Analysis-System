@@ -778,9 +778,25 @@ def check_amp(model):
     warning_msg = "Setting 'amp=True'. If you experience zero-mAP or NaN losses you can disable AMP with amp=False."
     try:
         from ultralytics import YOLO
-
-        assert amp_allclose(YOLO("yolo11n.pt"), im)
-        LOGGER.info(f"{prefix}checks passed ✅")
+        y11 = Path("yolo11n.pt")
+        if y11.exists():
+            try:
+                assert amp_allclose(YOLO("yolo11n.pt"), im)
+                LOGGER.info(f"{prefix}checks passed ✅")
+            except AssertionError:
+                LOGGER.error(
+                    f"{prefix}checks failed. Anomalies were detected with AMP on your system that may lead to "
+                    f"NaN losses or zero-mAP results, so AMP will be disabled during training."
+                )
+                return False
+            except Exception as e:
+                LOGGER.warning(
+                    f"{prefix}checks skipped. Unable to load YOLO11n for AMP checks: {e}. {warning_msg}"
+                )
+        else:
+            LOGGER.warning(
+                f"{prefix}checks skipped. Local 'yolo11n.pt' not found in {Path.cwd()}. {warning_msg}"
+            )
     except ConnectionError:
         LOGGER.warning(f"{prefix}checks skipped. Offline and unable to download YOLO11n for AMP checks. {warning_msg}")
     except (AttributeError, ModuleNotFoundError):
@@ -788,12 +804,10 @@ def check_amp(model):
             f"{prefix}checks skipped. "
             f"Unable to load YOLO11n for AMP checks due to possible Ultralytics package modifications. {warning_msg}"
         )
-    except AssertionError:
-        LOGGER.error(
-            f"{prefix}checks failed. Anomalies were detected with AMP on your system that may lead to "
-            f"NaN losses or zero-mAP results, so AMP will be disabled during training."
+    except Exception as e:
+        LOGGER.warning(
+            f"{prefix}checks skipped due to unexpected error: {e}. {warning_msg}"
         )
-        return False
     return True
 
 

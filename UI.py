@@ -120,8 +120,15 @@ class VideoThread(QThread):
         # 加载字体
         font = load_font()
 
-        # 表情标签
+        # 表情标签，优先从模型 names 映射到中文
         emotion_labels = ['愤怒', '厌恶', '高兴', '中性', '悲伤', '惊讶']
+        try:
+            if self.emotion_model and hasattr(self.emotion_model, 'names'):
+                names_dict = self.emotion_model.names
+                if isinstance(names_dict, dict) and len(names_dict) >= 6:
+                    emotion_labels = [df_to_cn.get(names_dict.get(i, str(i)), names_dict.get(i, str(i))) for i in range(len(names_dict))]
+        except Exception:
+            pass
 
         # 初始化视频源
         if self.mode == 'camera':
@@ -441,6 +448,7 @@ class FaceDetectionApp(QMainWindow):
 
         # 设置应用标题和图标
         self.setWindowTitle("端到端的多源信息融合与课堂交互行为分析系统")
+        self.setWindowIcon(QIcon(os.path.join(os.path.dirname(__file__), "LOGO.png")))
 
         # 设置窗口大小
         self.setMinimumSize(1700, 1100)
@@ -500,26 +508,42 @@ class FaceDetectionApp(QMainWindow):
         # 设置布局边距，特别是增加底部边距
         control_panel_layout.setContentsMargins(30, 30, 30, 40)  # 进一步增加内边距
 
-        # 应用标题
+        # 应用标题（蓝白风） + 品牌LOGO
         title_label = QLabel("人脸检测与表情识别")
         title_label.setAlignment(Qt.AlignCenter)
         title_font = QFont()
-        title_font.setPointSize(26)  # 进一步增加字体大小
+        title_font.setPointSize(26)
         title_font.setBold(True)
         title_label.setFont(title_font)
-        # 设置内边距，防止文字被边框遮挡，添加渐变背景
+        # 蓝白卡片样式的标题
         title_label.setStyleSheet("""
-            padding: 30px; 
-            margin-top: 15px;
-            margin-bottom: 15px;
-            font-size: 20px;  
-            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3A1C71, stop:0.5 #D76D77, stop:1 #FFAF7B);
+            padding: 16px;
+            margin-top: 10px;
+            margin-bottom: 10px;
+            font-size: 20px;
+            background-color: #F7FAFF;
+            border: 1px solid #D8E6F3;
             border-radius: 12px;
-            color: white;
+            color: #0D47A1;
             font-weight: bold;
-            letter-spacing: 2px;
+            letter-spacing: 1px;
         """)
-        control_panel_layout.addWidget(title_label)
+        # 左侧品牌区：仅展示 LOGO（放大）
+        logo_label = QLabel()
+        try:
+            _logo_path = os.path.join(os.path.dirname(__file__), "LOGO.png")
+            _pix = QPixmap(_logo_path)
+            if not _pix.isNull():
+                logo_label.setPixmap(_pix.scaled(72, 72, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:
+            pass
+        logo_label.setFixedSize(76, 76)
+        logo_label.setStyleSheet("background: transparent;")
+        brand_layout = QHBoxLayout()
+        brand_layout.setSpacing(12)
+        brand_layout.addWidget(logo_label)
+        brand_layout.addStretch()
+        control_panel_layout.addLayout(brand_layout)
 
         # 添加分割线
         line = QFrame()
@@ -590,6 +614,17 @@ class FaceDetectionApp(QMainWindow):
         """)
         model_layout.addWidget(model_label)
         model_layout.addWidget(self.model_combo)
+
+        # YOLOPRO 快捷按钮
+        yolopro_layout = QHBoxLayout()
+        self.yolopro_button = QPushButton("YOLOPRO")
+        self.yolopro_button.setToolTip("一键切换到训练好的 YOLOPRO 模型")
+        self.yolopro_button.clicked.connect(self.use_yolopro_model)
+        self.yolopro_button.setStyleSheet("padding: 8px; font-size: 14px;")
+        yolopro_layout.addWidget(self.yolopro_button)
+        yolopro_layout.addStretch()
+        model_layout.addLayout(yolopro_layout)
+
         param_layout.addLayout(model_layout)
 
         # 置信度阈值
@@ -710,9 +745,9 @@ class FaceDetectionApp(QMainWindow):
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setMinimumSize(900, 650)  # 增加图像显示区域尺寸
         self.image_label.setStyleSheet("""
-            background-color: #1E1E1E; 
-            border-radius: 15px;
-            border: 2px solid #444444;
+            background-color: #FFFFFF;
+            border-radius: 12px;
+            border: 1px solid #D8E6F3;
             padding: 8px;
         """)
         self.image_label.setText("等待开始检测...")
@@ -735,32 +770,20 @@ class FaceDetectionApp(QMainWindow):
         dash_layout.addWidget(QLabel("玩手机人数"), 2, 0)
         self.dash_phone_users_value = QLabel("0")
         dash_layout.addWidget(self.dash_phone_users_value, 2, 1)
-        # 玩手机比例
+        # playing手机比例
         dash_layout.addWidget(QLabel("玩手机比例"), 3, 0)
         self.dash_phone_ratio_bar = QProgressBar()
         self.dash_phone_ratio_bar.setRange(0, 100)
         self.dash_phone_ratio_bar.setValue(0)
         dash_layout.addWidget(self.dash_phone_ratio_bar, 3, 1)
-        # 表情分布
-        self.emotion_bars = {}
-        row = 4
-        for label_cn in EMOTION_LABELS_CN:
-            dash_layout.addWidget(QLabel(label_cn), row, 0)
-            bar = QProgressBar()
-            bar.setRange(0, 100)
-            bar.setValue(0)
-            bar.setFormat("%p%")
-            bar.setFixedHeight(16)
-            self.emotion_bars[label_cn] = bar
-            dash_layout.addWidget(bar, row, 1)
-            row += 1
+        # 仪表盘不显示情绪百分比，仅保留课堂相关指标
         self.dashboard_group.setLayout(dash_layout)
         display_layout.addWidget(self.dashboard_group)
 
         # 统计信息标签（简要）
         self.stats_label = QLabel("学生数：0｜玩手机：0")
         self.stats_label.setAlignment(Qt.AlignCenter)
-        self.stats_label.setStyleSheet("font-size: 16px; color: #E0E0E0; padding: 6px;")
+        self.stats_label.setStyleSheet("font-size: 16px; color: #1F2D3D; padding: 6px;")
         display_layout.addWidget(self.stats_label)
 
         # 添加显示区域到内容布局
@@ -773,97 +796,95 @@ class FaceDetectionApp(QMainWindow):
         self.apply_styles()
 
     def apply_styles(self):
-        # 设置应用整体样式
+        # 设置应用整体样式（蓝白主题）
         self.setStyleSheet("""
             QMainWindow {
-                background-color: #2D2D30;
+                background-color: #F2F7FF;
             }
             QLabel {
-                color: #E0E0E0;
-                font-size: 14px;  /* 增加字体大小 */
+                color: #1F2D3D;
+                font-size: 14px;
             }
             QPushButton {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0078D7, stop:1 #00A2FF);
+                background-color: #1E88E5;
                 color: white;
                 border: none;
-                padding: 10px;
-                border-radius: 6px;
+                padding: 12px;
+                border-radius: 8px;
                 font-weight: bold;
             }
             QPushButton:hover {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1C97EA, stop:1 #33B1FF);
+                background-color: #42A5F5;
             }
             QPushButton:pressed {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00559B, stop:1 #0078D7);
+                background-color: #1565C0;
             }
             QPushButton:disabled {
-                background-color: #555555;
-                color: #888888;
+                background-color: #AECBFA;
+                color: #E3F2FD;
             }
             QComboBox {
-                background-color: #3C3C3C;
-                color: #E0E0E0;
-                border: 1px solid #555555;
-                padding: 10px;  /* 增加内边距 */
-                border-radius: 5px;
-                font-size: 15px;  /* 增加字体大小 */
+                background-color: #FFFFFF;
+                color: #1F2D3D;
+                border: 1px solid #D8E6F3;
+                padding: 10px;
+                border-radius: 6px;
+                font-size: 15px;
             }
-            QComboBox::drop-down {
-                border: none;
-            }
+            QComboBox::drop-down { border: none; }
             QComboBox QAbstractItemView {
-                background-color: #3C3C3C;
-                color: #E0E0E0;
-                selection-background-color: #0078D7;
+                background-color: #FFFFFF;
+                color: #1F2D3D;
+                selection-background-color: #BBDEFB;
             }
             QGroupBox {
-                border: 1px solid #555555;
-                border-radius: 8px;
-                margin-top: 15px;
-                padding-top: 20px;
+                border: 1px solid #D8E6F3;
+                border-radius: 10px;
+                margin-top: 12px;
+                padding-top: 18px;
                 font-weight: bold;
-                font-size: 16px;  /* 增加字体大小 */
-                color: #E0E0E0;
+                font-size: 16px;
+                color: #1F2D3D;
+                background-color: #FFFFFF;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 left: 15px;
-                padding: 0 8px 0 8px;
-                margin-top: 8px;
+                padding: 0 8px;
+                margin-top: 6px;
             }
             QSlider::groove:horizontal {
-                border: 1px solid #999999;
-                height: 12px;  /* 增加高度 */
-                background: #3C3C3C;
+                border: 1px solid #D8E6F3;
+                height: 12px;
+                background: #FFFFFF;
                 margin: 2px 0;
                 border-radius: 6px;
             }
             QSlider::handle:horizontal {
-                background: #0078D7;
-                border: 1px solid #0078D7;
-                width: 22px;  /* 增加宽度 */
-                height: 22px;  /* 增加高度 */
-                margin: -6px 0;
-                border-radius: 11px;
+                background: #1E88E5;
+                border: 1px solid #1E88E5;
+                width: 20px;
+                height: 20px;
+                margin: -5px 0;
+                border-radius: 10px;
             }
-            QSlider::handle:horizontal:hover {
-                background: #1C97EA;
-            }
+            QSlider::handle:horizontal:hover { background: #42A5F5; }
             QProgressBar {
-                border: 1px solid #555555;
-                border-radius: 5px;
+                border: 1px solid #D8E6F3;
+                border-radius: 6px;
                 text-align: center;
-                color: white;
+                color: #1F2D3D;
                 font-size: 14px;
+                background-color: #FFFFFF;
             }
             QProgressBar::chunk {
-                background-color: #0078D7;
-                border-radius: 5px;
+                background-color: #1E88E5;
+                border-radius: 6px;
             }
             QFrame {
-                background-color: #252526;
+                background-color: #FFFFFF;
                 border-radius: 10px;
-                border: 1px solid #333333;
+                border: 1px solid #D8E6F3;
             }
         """)
 
@@ -892,7 +913,7 @@ class FaceDetectionApp(QMainWindow):
                 det_path = "yolo11n.pt"
             self.det_model = YOLO(det_path) if det_path else None
             if self.det_model is None:
-                print("[UI] 未找到通用检测模型 yolo11x.pt/yolo11n.pt，玩手机与学生人数将回退")
+                print("[UI] 未找到通用检测模型 yolo11x.pt/yolo11n.pt，playing手机与学生人数将回退")
 
             # 加载表情识别模型
             self.emotion_models = {}
@@ -963,6 +984,53 @@ class FaceDetectionApp(QMainWindow):
                 QMessageBox.critical(self, "错误", f"加载模型 {model_name} 失败: {str(e)}")
         else:
             QMessageBox.warning(self, "警告", f"模型文件 {model_path} 不存在")
+
+    def use_yolopro_model(self):
+        """一键切换到训练好的 YOLOPRO 分类模型"""
+        try:
+            base_dir = os.path.abspath(os.path.join(os.getcwd(), 'runs', 'classify'))
+            candidates = []
+
+            # 首选固定路径 runs/classify/YOLOPRO/weights/best.pt
+            fixed_path = os.path.join(base_dir, 'YOLOPRO', 'weights', 'best.pt')
+            if os.path.exists(fixed_path):
+                candidates.append(fixed_path)
+
+            # 兼容其他训练输出目录，收集可用的 best.pt
+            try:
+                import glob
+                candidates += glob.glob(os.path.join(base_dir, 'fer2013_plus_optimized*', 'weights', 'best.pt'))
+                candidates += glob.glob(os.path.join(base_dir, 'fer2013_smoke_gpu*', 'weights', 'best.pt'))
+                candidates += glob.glob(os.path.join(base_dir, '*', 'weights', 'best.pt'))
+            except Exception:
+                pass
+
+            if not candidates:
+                QMessageBox.warning(self, "警告", "未找到 YOLOPRO 或任何分类 best.pt 权重")
+                return
+
+            # 选择最近修改的权重文件
+            candidates = sorted(candidates, key=lambda p: os.path.getmtime(p))
+            best_path = candidates[-1]
+
+            # 写入路径并更新下拉框
+            self.model_paths['YOLOPRO'] = best_path
+            if self.model_combo.findText('YOLOPRO') == -1:
+                self.model_combo.addItem('YOLOPRO')
+            self.model_combo.setCurrentText('YOLOPRO')
+
+            # 加载模型
+            try:
+                self.emotion_models['YOLOPRO'] = YOLO(best_path)
+                self.emotion_model = self.emotion_models['YOLOPRO']
+                self.emotion_model_type = 'yolo'
+                if self.video_thread and self.video_thread.isRunning():
+                    self.video_thread.set_models(self.face_model, self.emotion_model, self.pose_model, self.det_model)
+                QMessageBox.information(self, "提示", f"已切换到 YOLOPRO 模型：\n{best_path}")
+            except Exception as e:
+                QMessageBox.critical(self, "错误", f"加载 YOLOPRO 失败：{e}")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"YOLOPRO 处理异常：{e}")
 
     def mode_changed(self):
         """处理模式变更"""
