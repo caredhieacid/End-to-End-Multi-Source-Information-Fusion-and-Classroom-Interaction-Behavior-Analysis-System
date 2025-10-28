@@ -16,10 +16,12 @@ import cv2
 import numpy as np
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
                              QWidget, QFileDialog, QComboBox, QSlider, QStyle, QStyleFactory,
-                             QFrame, QSplitter, QGroupBox, QGridLayout, QMessageBox, QProgressBar)
+                             QFrame, QSplitter, QGroupBox, QGridLayout, QMessageBox, QProgressBar,
+                             QCheckBox, QPlainTextEdit, QScrollArea, QSizePolicy)
 from PyQt5.QtGui import QPixmap, QImage, QFont, QPalette, QColor, QIcon
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread, QSize
 import qdarkstyle
+import time
 # 在导入深度学习库前禁用 GPU 检测，避免启动卡顿
 os.environ.pop('CUDA_VISIBLE_DEVICES', None)
 os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')
@@ -410,6 +412,117 @@ class VideoThread(QThread):
                 cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 255, 255), 2)
                 frame = cv2_add_chinese_text(frame, '手机', (px1, max(0, py1-20)), (0, 255, 255), font)
 
+            # —— 看邻座与交头接耳（纯视觉启发式）——
+            look_neighbor_flags = [False] * len(persons)
+            whisper_pairs = []
+            # 计算每个 person 的中心与行邻居
+            centers = []
+            for p in persons:
+                x1, y1, x2, y2 = p['bbox']
+                centers.append(((x1 + x2) // 2, (y1 + y2) // 2, x2 - x1, y2 - y1))
+
+            def head_direction_from_kpts(kpts, person_w):
+                """使用 COCO 关键点近似头部朝向：鼻(0)与双眼(1,2)的水平关系。返回 'left'/'right'/'front' 与偏转强度。"""
+                try:
+                    if kpts is None or len(kpts) < 3:
+                        return 'front', 0.0
+                    nose_x = float(kpts[0][0])
+                    eye_l_x = float(kpts[1][0])
+                    eye_r_x = float(kpts[2][0])
+                    eyes_avg_x = (eye_l_x + eye_r_x) / 2.0
+                    # 鼻子相对双眼中心的水平偏移占人框宽度的比例
+                    offset = (nose_x - eyes_avg_x) / max(1.0, float(person_w))
+                    # 阈值：偏移超过 ~5% 认为是明显侧头
+                    if offset > 0.05:
+                        return 'right', offset
+                    elif offset < -0.05:
+                        return 'left', -offset
+                    else:
+                        return 'front', abs(offset)
+                except Exception:
+                    return 'front', 0.0
+
+            # 为每个 person 寻找最近的左右邻居（同排：垂直差小于高度的 0.35）
+            neighbors_lr = []  # [(left_idx or None, right_idx or None)]
+            for i, ((cx_i, cy_i, w_i, h_i)) in enumerate(centers):
+                left_idx = None
+                right_idx = None
+                min_dx_left = 1e9
+                min_dx_right = 1e9
+                row_thresh = int(h_i * 0.35)
+                for j, ((cx_j, cy_j, w_j, h_j)) in enumerate(centers):
+                    if i == j:
+                        continue
+                    dy = abs(cy_i - cy_j)
+                    if dy > row_thresh:
+                        continue
+                    dx = cx_j - cx_i
+                    if dx < 0 and abs(dx) < min_dx_left:
+                        min_dx_left = abs(dx)
+                        left_idx = j
+                    elif dx > 0 and dx < min_dx_right:
+                        min_dx_right = dx
+                        right_idx = j
+                neighbors_lr.append((left_idx, right_idx))
+
+            # 判断看邻座：朝向匹配且水平距离较近
+            for i, p in enumerate(persons):
+                (x1, y1, x2, y2) = p['bbox']
+                person_w = max(1, x2 - x1)
+                left_idx, right_idx = neighbors_lr[i]
+                dir_label, dir_strength = head_direction_from_kpts(p.get('kpts'), person_w)
+                near_thresh = int(person_w * 1.2)
+                if dir_label == 'left' and left_idx is not None:
+                    cx_i = centers[i][0]
+                    cx_j = centers[left_idx][0]
+                    if abs(cx_i - cx_j) <= near_thresh and dir_strength >= 0.05:
+                        look_neighbor_flags[i] = True
+                        # 标注当前人框
+                        frame = cv2_add_chinese_text(frame, '看邻座', (x1, max(0, y1 - 24)), (0, 0, 255), font)
+                elif dir_label == 'right' and right_idx is not None:
+                    cx_i = centers[i][0]
+                    cx_j = centers[right_idx][0]
+                    if abs(cx_i - cx_j) <= near_thresh and dir_strength >= 0.05:
+                        look_neighbor_flags[i] = True
+                        frame = cv2_add_chinese_text(frame, '看邻座', (x1, max(0, y1 - 24)), (0, 0, 255), font)
+
+            # 判断交头接耳：相互看对方且相距较近（同排）
+            used_pairs = set()
+            for i, p in enumerate(persons):
+                li, ri = neighbors_lr[i]
+                # 若 i 看左邻居且左邻居也看右（指向 i），判为一对
+                if look_neighbor_flags[i] and li is not None:
+                    j = li
+                    lj, rj = neighbors_lr[j]
+                    # j 的右邻居为 i 并且 j 的朝向为 right
+                    dir_j, _ = head_direction_from_kpts(persons[j].get('kpts'), centers[j][2])
+                    if rj == i and dir_j == 'right':
+                        pair = tuple(sorted((i, j)))
+                        if pair not in used_pairs:
+                            used_pairs.add(pair)
+                            whisper_pairs.append(pair)
+                            # 连接线与标注
+                            (cx_i, cy_i, _, _) = centers[i]
+                            (cx_j, cy_j, _, _) = centers[j]
+                            cv2.line(frame, (cx_i, cy_i), (cx_j, cy_j), (0, 0, 255), 2)
+                            mid_x, mid_y = (cx_i + cx_j) // 2, (cy_i + cy_j) // 2
+                            frame = cv2_add_chinese_text(frame, '交头接耳', (mid_x, max(0, mid_y - 20)), (255, 0, 0), font)
+                # 若 i 看右邻居且右邻居也看左（指向 i），判为一对
+                if look_neighbor_flags[i] and ri is not None:
+                    j = ri
+                    lj, rj = neighbors_lr[j]
+                    dir_j, _ = head_direction_from_kpts(persons[j].get('kpts'), centers[j][2])
+                    if lj == i and dir_j == 'left':
+                        pair = tuple(sorted((i, j)))
+                        if pair not in used_pairs:
+                            used_pairs.add(pair)
+                            whisper_pairs.append(pair)
+                            (cx_i, cy_i, _, _) = centers[i]
+                            (cx_j, cy_j, _, _) = centers[j]
+                            cv2.line(frame, (cx_i, cy_i), (cx_j, cy_j), (0, 0, 255), 2)
+                            mid_x, mid_y = (cx_i + cx_j) // 2, (cy_i + cy_j) // 2
+                            frame = cv2_add_chinese_text(frame, '交头接耳', (mid_x, max(0, mid_y - 20)), (255, 0, 0), font)
+
             # 当没有 person 框时，使用人脸数量作为学生数量的近似
             if students_count == 0:
                 students_count = len(face_boxes)
@@ -422,7 +535,14 @@ class VideoThread(QThread):
 
             # 发送统计数据到 UI
             try:
-                self.stats_signal.emit({'students': students_count, 'phone': phone_users_count, 'phones_detected': phones_detected, 'emotions': emotion_counts})
+                self.stats_signal.emit({
+                    'students': students_count,
+                    'phone': phone_users_count,
+                    'phones_detected': phones_detected,
+                    'emotions': emotion_counts,
+                    'look_neighbor': int(sum(1 for f in look_neighbor_flags if f)),
+                    'whisper_pairs': int(len(whisper_pairs)),
+                })
             except Exception:
                 pass
 
@@ -503,7 +623,9 @@ class FaceDetectionApp(QMainWindow):
         # 创建左侧控制面板
         control_panel = QFrame()
         control_panel.setFrameShape(QFrame.StyledPanel)
-        control_panel.setMaximumWidth(600)  # 将控制面板宽度从650px增加到800px
+        # 去掉最大宽度限制，改为设置合理的最小宽度并允许用户通过分隔条调节
+        control_panel.setMinimumWidth(500)
+        control_panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         control_panel_layout = QVBoxLayout(control_panel)
         # 设置布局边距，特别是增加底部边距
         control_panel_layout.setContentsMargins(30, 30, 30, 40)  # 进一步增加内边距
@@ -726,14 +848,109 @@ class FaceDetectionApp(QMainWindow):
         self.progress_group.setVisible(False)
         control_panel_layout.addWidget(self.progress_group)
 
+        # 智慧教室功能
+        smart_group = QGroupBox("智慧教室")
+        smart_layout = QVBoxLayout()
+        smart_layout.setContentsMargins(25, 30, 25, 25)
+        smart_layout.setSpacing(16)
+
+        # 课堂计时
+        time_row = QHBoxLayout()
+        time_row.addWidget(QLabel("课堂计时："))
+        self.class_time_label = QLabel("00:00:00")
+        self.class_time_label.setStyleSheet("font-size: 16px; font-weight: bold;")
+        time_row.addWidget(self.class_time_label)
+        time_row.addStretch()
+        smart_layout.addLayout(time_row)
+
+        # 行为提醒开关
+        self.alert_checkbox = QCheckBox("启用行为提醒（系统提示音）")
+        self.alert_checkbox.setChecked(False)
+        smart_layout.addWidget(self.alert_checkbox)
+
+        # 玩手机比例阈值
+        phone_row = QHBoxLayout()
+        phone_row.setSpacing(10)
+        self.phone_ratio_thresh_label = QLabel("玩手机比例阈值：30%")
+        self.phone_ratio_thresh_label.setWordWrap(True)
+        self.phone_ratio_thresh_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self.phone_ratio_thresh_slider = QSlider(Qt.Horizontal)
+        self.phone_ratio_thresh_slider.setRange(5, 95)
+        self.phone_ratio_thresh_slider.setValue(30)
+        self.phone_ratio_thresh_slider.setTickPosition(QSlider.TicksBelow)
+        self.phone_ratio_thresh_slider.setTickInterval(5)
+        self.phone_ratio_thresh_slider.valueChanged.connect(self.on_phone_ratio_thresh_changed)
+        self.phone_ratio_thresh_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        phone_row.addWidget(self.phone_ratio_thresh_label)
+        phone_row.addWidget(self.phone_ratio_thresh_slider)
+        smart_layout.addLayout(phone_row)
+
+        # 看邻座人数阈值
+        look_row = QHBoxLayout()
+        look_row.setSpacing(10)
+        self.look_neighbor_thresh_label = QLabel("看邻座人数阈值：2")
+        self.look_neighbor_thresh_label.setWordWrap(True)
+        self.look_neighbor_thresh_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self.look_neighbor_thresh_slider = QSlider(Qt.Horizontal)
+        self.look_neighbor_thresh_slider.setRange(0, 20)
+        self.look_neighbor_thresh_slider.setValue(2)
+        self.look_neighbor_thresh_slider.setTickPosition(QSlider.TicksBelow)
+        self.look_neighbor_thresh_slider.setTickInterval(2)
+        self.look_neighbor_thresh_slider.valueChanged.connect(self.on_look_neighbor_thresh_changed)
+        self.look_neighbor_thresh_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        look_row.addWidget(self.look_neighbor_thresh_label)
+        look_row.addWidget(self.look_neighbor_thresh_slider)
+        smart_layout.addLayout(look_row)
+
+        # 交头接耳对数阈值
+        whisper_row = QHBoxLayout()
+        whisper_row.setSpacing(10)
+        self.whisper_pairs_thresh_label = QLabel("交头接耳对数阈值：1")
+        self.whisper_pairs_thresh_label.setWordWrap(True)
+        self.whisper_pairs_thresh_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self.whisper_pairs_thresh_slider = QSlider(Qt.Horizontal)
+        self.whisper_pairs_thresh_slider.setRange(0, 10)
+        self.whisper_pairs_thresh_slider.setValue(1)
+        self.whisper_pairs_thresh_slider.setTickPosition(QSlider.TicksBelow)
+        self.whisper_pairs_thresh_slider.setTickInterval(1)
+        self.whisper_pairs_thresh_slider.valueChanged.connect(self.on_whisper_pairs_thresh_changed)
+        self.whisper_pairs_thresh_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        whisper_row.addWidget(self.whisper_pairs_thresh_label)
+        whisper_row.addWidget(self.whisper_pairs_thresh_slider)
+        smart_layout.addLayout(whisper_row)
+
+        # 事件日志与重置
+        self.event_log = QPlainTextEdit()
+        self.event_log.setReadOnly(True)
+        self.event_log.setMaximumHeight(130)
+        self.event_log.setStyleSheet("background:#FAFAFA; border:1px solid #D8E6F3; border-radius:6px; padding:6px; font-size:13px;")
+        smart_layout.addWidget(self.event_log)
+        btn_row = QHBoxLayout()
+        self.reset_stats_button = QPushButton("清空日志/重置计时")
+        self.reset_stats_button.clicked.connect(self.reset_smart_stats)
+        btn_row.addWidget(self.reset_stats_button)
+        self.export_stats_button = QPushButton("导出当前统计")
+        self.export_stats_button.clicked.connect(self.export_current_stats)
+        btn_row.addWidget(self.export_stats_button)
+        smart_layout.addLayout(btn_row)
+
+        smart_group.setLayout(smart_layout)
+        # 直接加入分组，整体由左侧滚动区域承载，避免嵌套滚动条
+        control_panel_layout.addWidget(smart_group)
+
         # 添加弹性空间，但不要占用太多空间
         spacer = QWidget()
         spacer.setMinimumHeight(5)
         spacer.setMaximumHeight(10)
         control_panel_layout.addWidget(spacer)
 
-        # 将左侧控制面板添加到内容布局
-        content_layout.addWidget(control_panel)
+        # 将左侧控制面板放入滚动区域，避免内容过多时垂直挤压
+        control_scroll = QScrollArea()
+        control_scroll.setWidget(control_panel)
+        control_scroll.setWidgetResizable(True)
+        control_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        control_scroll.setStyleSheet("QScrollArea { border: 0px; }")
+        control_scroll.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Expanding)
 
         # 创建右侧显示区域
         display_panel = QFrame()
@@ -776,6 +993,19 @@ class FaceDetectionApp(QMainWindow):
         self.dash_phone_ratio_bar.setRange(0, 100)
         self.dash_phone_ratio_bar.setValue(0)
         dash_layout.addWidget(self.dash_phone_ratio_bar, 3, 1)
+        # 看邻座 / 交头接耳
+        dash_layout.addWidget(QLabel("疑似看邻座"), 4, 0)
+        self.dash_look_neighbor_value = QLabel("0")
+        dash_layout.addWidget(self.dash_look_neighbor_value, 4, 1)
+        dash_layout.addWidget(QLabel("疑似交头接耳对数"), 5, 0)
+        self.dash_whisper_pairs_value = QLabel("0")
+        dash_layout.addWidget(self.dash_whisper_pairs_value, 5, 1)
+        # 纪律指数
+        dash_layout.addWidget(QLabel("纪律指数"), 6, 0)
+        self.dash_discipline_bar = QProgressBar()
+        self.dash_discipline_bar.setRange(0, 100)
+        self.dash_discipline_bar.setValue(100)
+        dash_layout.addWidget(self.dash_discipline_bar, 6, 1)
         # 仪表盘不显示情绪百分比，仅保留课堂相关指标
         self.dashboard_group.setLayout(dash_layout)
         display_layout.addWidget(self.dashboard_group)
@@ -786,8 +1016,16 @@ class FaceDetectionApp(QMainWindow):
         self.stats_label.setStyleSheet("font-size: 16px; color: #1F2D3D; padding: 6px;")
         display_layout.addWidget(self.stats_label)
 
-        # 添加显示区域到内容布局
-        content_layout.addWidget(display_panel, 1)
+        # 使用水平分隔条，允许用户拖拽调整左右区域宽度
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.addWidget(control_scroll)
+        splitter.addWidget(display_panel)
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 0)  # 左侧不抢占空间
+        splitter.setStretchFactor(1, 1)  # 右侧优先扩展
+        # 初始尺寸分配（可根据窗口大小自动调整）
+        splitter.setSizes([600, 1000])
+        content_layout.addWidget(splitter)
 
         # 将内容布局添加到主布局
         full_layout.addLayout(content_layout, 1)
@@ -1102,6 +1340,9 @@ class FaceDetectionApp(QMainWindow):
             self.file_button.setEnabled(self.mode_combo.currentIndex() > 0)
             self.model_combo.setEnabled(True)  # 启用模型选择
             self.progress_group.setVisible(False)
+            # 停止计时
+            if hasattr(self, 'class_timer'):
+                self.class_timer.stop()
         elif self.video_thread and not self.video_thread.isRunning() and self.mode_combo.currentIndex() == 1:
             # 图片模式特殊处理：线程可能已经结束但UI状态未更新
             self.start_button.setText("开始检测")
@@ -1177,6 +1418,17 @@ class FaceDetectionApp(QMainWindow):
             # 启动线程
             self.video_thread.start()
 
+            # 启动课堂计时（非图片模式）
+            if not hasattr(self, 'class_timer'):
+                self.class_timer = QTimer(self)
+                self.class_timer.timeout.connect(self.update_class_time)
+            self.class_time_seconds = 0
+            if mode != 1:
+                self.class_timer.start(1000)
+            # 清空日志起始提示
+            self.event_log.clear()
+            self.append_event_log("课堂监测开始")
+
             # 对于图片模式，需要在线程结束后自动更新UI状态
             if mode == 1:  # 图片模式
                 self.video_thread.finished.connect(lambda: self.image_processed_callback())
@@ -1191,10 +1443,14 @@ class FaceDetectionApp(QMainWindow):
         self.progress_bar.setValue(value)
 
     def update_stats(self, stats: dict):
+        # 缓存最新统计，便于导出
+        self.last_stats = stats.copy()
         students = stats.get('students', 0)
         phone_users = stats.get('phone', 0)
         phones_detected = stats.get('phones_detected', 0)
         emotions = stats.get('emotions', {})
+        look_neighbor = stats.get('look_neighbor', 0)
+        whisper_pairs = stats.get('whisper_pairs', 0)
         self.stats_label.setText(f"学生数：{students}｜玩手机：{phone_users}")
         # 仪表盘数值
         if hasattr(self, 'dash_students_value'):
@@ -1206,6 +1462,51 @@ class FaceDetectionApp(QMainWindow):
         if hasattr(self, 'dash_phone_ratio_bar'):
             ratio = int(100 * phone_users / max(1, students))
             self.dash_phone_ratio_bar.setValue(ratio)
+        if hasattr(self, 'dash_look_neighbor_value'):
+            self.dash_look_neighbor_value.setText(str(look_neighbor))
+        if hasattr(self, 'dash_whisper_pairs_value'):
+            self.dash_whisper_pairs_value.setText(str(whisper_pairs))
+        # 纪律指数（简式）：100 - 手机比例*80 - 看邻座*4 - 交头对数*6
+        try:
+            phone_ratio = (phone_users / max(1, students)) * 100.0
+            score = int(max(0.0, 100.0 - min(100.0, phone_ratio * 0.8) - look_neighbor * 4.0 - whisper_pairs * 6.0))
+            if hasattr(self, 'dash_discipline_bar'):
+                self.dash_discipline_bar.setValue(score)
+        except Exception:
+            pass
+
+        # 行为提醒（去抖与冷却）
+        try:
+            if hasattr(self, 'alert_checkbox') and self.alert_checkbox.isChecked():
+                now = time.time()
+                cooldown = getattr(self, 'alert_cooldown_seconds', 8)
+                last = getattr(self, 'alert_last_beep_time', 0.0)
+                phone_thresh = getattr(self, 'phone_ratio_thresh_slider', None)
+                look_thresh = getattr(self, 'look_neighbor_thresh_slider', None)
+                whisper_thresh = getattr(self, 'whisper_pairs_thresh_slider', None)
+                phone_ok = False
+                look_ok = False
+                whisper_ok = False
+                if phone_thresh is not None:
+                    phone_ratio_val = int((phone_users / max(1, students)) * 100.0)
+                    phone_ok = phone_ratio_val >= self.phone_ratio_thresh_slider.value()
+                if look_thresh is not None:
+                    look_ok = look_neighbor >= self.look_neighbor_thresh_slider.value()
+                if whisper_thresh is not None:
+                    whisper_ok = whisper_pairs >= self.whisper_pairs_thresh_slider.value()
+                if (phone_ok or look_ok or whisper_ok) and (now - last >= cooldown):
+                    QApplication.beep()
+                    self.alert_last_beep_time = now
+                    msg_parts = []
+                    if phone_ok:
+                        msg_parts.append(f"玩手机比例 {phone_ratio_val}% ≥ 阈值 {self.phone_ratio_thresh_slider.value()}%")
+                    if look_ok:
+                        msg_parts.append(f"看邻座人数 {look_neighbor} ≥ 阈值 {self.look_neighbor_thresh_slider.value()}")
+                    if whisper_ok:
+                        msg_parts.append(f"交头接耳对数 {whisper_pairs} ≥ 阈值 {self.whisper_pairs_thresh_slider.value()}")
+                    self.append_event_log("提醒：" + "；".join(msg_parts))
+        except Exception:
+            pass
         # 表情分布更新
         total_faces = sum(emotions.values()) if isinstance(emotions, dict) else 0
         if hasattr(self, 'emotion_bars') and isinstance(self.emotion_bars, dict):
@@ -1213,6 +1514,92 @@ class FaceDetectionApp(QMainWindow):
                 val = emotions.get(label_cn, 0)
                 perc = int(100 * (val / max(1, total_faces)))
                 bar.setValue(perc)
+
+    def update_class_time(self):
+        """每秒更新课堂计时显示"""
+        self.class_time_seconds = getattr(self, 'class_time_seconds', 0) + 1
+        h = self.class_time_seconds // 3600
+        m = (self.class_time_seconds % 3600) // 60
+        s = self.class_time_seconds % 60
+        self.class_time_label.setText(f"{h:02d}:{m:02d}:{s:02d}")
+
+    def append_event_log(self, message: str):
+        """追加事件日志（带时间戳，最多保留100行）"""
+        ts = time.strftime("%H:%M:%S")
+        self.event_log.appendPlainText(f"[{ts}] {message}")
+        # 限制行数防止过长
+        try:
+            text = self.event_log.toPlainText().splitlines()
+            if len(text) > 100:
+                text = text[-100:]
+                self.event_log.setPlainText("\n".join(text))
+        except Exception:
+            pass
+
+    def reset_smart_stats(self):
+        """清空日志并重置课堂计时"""
+        self.event_log.clear()
+        self.class_time_seconds = 0
+        self.class_time_label.setText("00:00:00")
+        self.alert_last_beep_time = 0.0
+
+    def on_phone_ratio_thresh_changed(self, val: int):
+        self.phone_ratio_thresh_label.setText(f"玩手机比例阈值：{val}%")
+
+    def on_look_neighbor_thresh_changed(self, val: int):
+        self.look_neighbor_thresh_label.setText(f"看邻座人数阈值：{val}")
+
+    def on_whisper_pairs_thresh_changed(self, val: int):
+        self.whisper_pairs_thresh_label.setText(f"交头接耳对数阈值：{val}")
+
+    def export_current_stats(self):
+        """导出当前仪表盘统计为CSV文件"""
+        # 组织数据
+        stats = getattr(self, 'last_stats', {}) or {}
+        students = stats.get('students', 0)
+        phone_users = stats.get('phone', 0)
+        phones_detected = stats.get('phones_detected', 0)
+        look_neighbor = stats.get('look_neighbor', 0)
+        whisper_pairs = stats.get('whisper_pairs', 0)
+        emotions = stats.get('emotions', {}) or {}
+        phone_ratio = 0.0
+        try:
+            phone_ratio = (phone_users / max(1, students)) * 100.0
+        except Exception:
+            phone_ratio = 0.0
+        # 纪律指数（与仪表一致）
+        score = int(max(0.0, 100.0 - min(100.0, phone_ratio * 0.8) - look_neighbor * 4.0 - whisper_pairs * 6.0))
+
+        # 保存对话框
+        ts_name = time.strftime("%Y%m%d_%H%M%S")
+        default_name = f"ClassSense_stats_{ts_name}.csv"
+        save_path, _ = QFileDialog.getSaveFileName(self, "导出当前统计", default_name, "CSV 文件 (*.csv)")
+        if not save_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
+            # 写入CSV
+            import csv
+            with open(save_path, "w", newline='', encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(["时间", time.strftime("%Y-%m-%d %H:%M:%S")])
+                writer.writerow(["课堂计时", self.class_time_label.text()])
+                writer.writerow(["学生数", students])
+                writer.writerow(["玩手机人数", phone_users])
+                writer.writerow(["检测到手机数量", phones_detected])
+                writer.writerow(["玩手机比例(%)", f"{phone_ratio:.1f}"])
+                writer.writerow(["看邻座人数", look_neighbor])
+                writer.writerow(["交头接耳对数", whisper_pairs])
+                writer.writerow(["纪律指数", score])
+                # 情绪分布
+                writer.writerow(["情绪分布", "比例(%)"])
+                total_faces = sum(emotions.values())
+                for label_cn, val in emotions.items():
+                    perc = int(100 * (val / max(1, total_faces)))
+                    writer.writerow([label_cn, perc])
+            self.append_event_log(f"已导出统计到：{save_path}")
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", f"保存统计失败：{e}")
 
     def convert_cv_qt(self, cv_img):
         """将OpenCV图像转换为QPixmap"""
